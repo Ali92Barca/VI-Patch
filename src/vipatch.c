@@ -42,6 +42,7 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 #include "colorfilter.h"   /* before patches.h: Color filter types (PR #105, SoftCastleCode) */
+#include "label_text.h"    /* radio-wheel label match, shared with tests/test_label_text.c */
 #ifdef PRIVATE
 #include "patches_private.h"
 #else
@@ -1235,16 +1236,7 @@ static void gy_tick(void) {
 #define RC_LOG    RADIO_DIR "/custom.log"
 #define RC_CLONE  0xE7C6000u
 #define RC_HASH   0xF60CF1EAu        /* joaat("vip_radio_custom"); names table answers it with "Custom" */
-static int is_audio(const char *n) {
-    const char *d = strrchr(n, '.');
-    return d && (!strcasecmp(d, ".mp3") || !strcasecmp(d, ".flac") || !strcasecmp(d, ".wav") || !strcasecmp(d, ".ogg"));
-}
-static int dir_has_music(const char *p) {
-    DIR *d = opendir(p); struct dirent *e; int r = 0;
-    while (d && !r && (e = readdir(d))) if (e->d_name[0] != '.' && is_audio(e->d_name)) r = 1;
-    if (d) closedir(d);
-    return r;
-}
+#include "radio_scan.h"             /* #204: root + first-level album folders, same places the player scans */
 static int music_present(void) {
     if (dir_has_music(RADIO_DIR)) return 1;
     for (int u = 0; u < 8; u++) { char p[32]; snprintf(p, sizeof p, "/mnt/usb%d/radio", u); if (dir_has_music(p)) return 1; }
@@ -1844,7 +1836,7 @@ static void ri_label(void) {
                       another text (mixed wheel names, user 2026-12-03), writing would put "Custom" on that other name */
         static const char want[] = "Thrillbilly Mud Club Radio"; char cur[sizeof want] = {0}; static uint64_t warned;
         int rr = rc_rd(str, cur, sizeof want - 1);   /* its own name, or "Custom" written into it in place (rc_cap_poll) */
-        if (rr || (memcmp(cur, want, sizeof want - 1) && memcmp(cur, "Custom\0illy Mud Club Radio", sizeof want - 1))) {
+        if (rr || !label_text_is_custom(cur, sizeof cur)) {
             if (warned != str) {
                 warned = str;
                 for (size_t i = 0; i < sizeof cur - 1; i++) if ((unsigned char)cur[i] < 0x20) cur[i] = '.';
