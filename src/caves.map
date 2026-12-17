@@ -97,3 +97,4 @@ own    | 0xE802800 | 0xE802C00   | Custom radio           |          | radiomult
 own    | 0xE802C00 | 0xE802C80   | Custom radio           |          | station bitmap RIBM (1024 sound ids get our music: folder stations, live label hop; ri.c v2)
 own    | 0xE802D00 | 0xE802F40   | Custom radio           |          | iconpick v2 (runs/iconhold): code 0x73 B, data +0x80, 16 entries {grc, img, uitex} at +0xC0
 own    | 0xE803000 | 0xE803040   | Dismemberment          |          | gDM cave asm/gore_dm_own.asm 54 B + DM_CH float at 0xE803038 (dm_tick)
+own    | 0xE810000 | 0xE812412 | Unlock hidden settings |          | rowrec/names tables moved out of RO padding 0x9EC96D0..0x9ECBAE2 (LPZ Framegen 2.0 blob area 0x9EC8EC0..0x9ECC000 must stay zero); names table 0xE810D30

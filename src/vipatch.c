@@ -42,6 +42,7 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 #include "colorfilter.h"   /* before patches.h: Color filter types (PR #105, SoftCastleCode) */
+#include "label_text.h"    /* radio-wheel label match, shared with tests/test_label_text.c */
 #ifdef PRIVATE
 #include "patches_private.h"
 #else
@@ -210,7 +211,7 @@ static int hexb(const char *h, uint8_t *o, int max) {
     while (h[0] && h[1] && n < max && sscanf(h, "%2x", &v) == 1) { o[n++] = (uint8_t)v; h += 2; }
     return n;
 }
-enum { S_ORIG, S_DONE, S_MIXED, S_FAIL };
+enum { S_ORIG, S_DONE, S_MIXED, S_FAIL, S_OURS };   /* S_OURS: every entry is original or exactly our patched bytes (relaunch residue in segment padding that the loader does not re-zero: Unlock/FOV caves+data) */
 static int group_state(uint64_t base, const struct pgroup *g) {
     int orig = 0, done = 0;
     for (int i = 0; i < g->n; i++) {
@@ -221,7 +222,7 @@ static int group_state(uint64_t base, const struct pgroup *g) {
         if (!memcmp(cur, o, l->n)) orig++;
         else if (!memcmp(cur, nw, l->n)) done++;
     }
-    return orig == g->n ? S_ORIG : done == g->n ? S_DONE : S_MIXED;
+    return orig == g->n ? S_ORIG : done == g->n ? S_DONE : orig + done == g->n ? S_OURS : S_MIXED;
 }
 static int apply_group(uint64_t base, const struct pgroup *g) {
     for (int i = 0; i < g->n; i++) {           /* table order: caves first, then the jumps into them */
@@ -234,6 +235,23 @@ static int apply_group(uint64_t base, const struct pgroup *g) {
         }
     }
     return 0;
+}
+
+/* state-2 diagnostics: log the first foreign entries (neither original nor ours) so the log shows who wrote there */
+static void log_foreign(uint64_t base, const struct pgroup *g) {
+    int shown = 0;
+    for (int i = 0; i < g->n && shown < 4; i++) {
+        static uint8_t cur[2048], o[2048], nw[2048];
+        const struct pline *l = &g->l[i];
+        memset(o, 0, 8); memset(nw, 0, 8); memset(cur, 0, 8);
+        hexb(l->orig, o, sizeof o); hexb(l->new_, nw, sizeof nw);
+        if (phys_rw(base + l->rva, cur, l->n, 0)) continue;
+        if (!memcmp(cur, o, l->n) || !memcmp(cur, nw, l->n)) continue;
+        lg("  %s: foreign bytes at rva %x n=%d orig %02x%02x%02x%02x%02x%02x%02x%02x ours %02x%02x%02x%02x%02x%02x%02x%02x actual %02x%02x%02x%02x%02x%02x%02x%02x",
+           g->name, l->rva, l->n, o[0],o[1],o[2],o[3],o[4],o[5],o[6],o[7], nw[0],nw[1],nw[2],nw[3],nw[4],nw[5],nw[6],nw[7],
+           cur[0],cur[1],cur[2],cur[3],cur[4],cur[5],cur[6],cur[7]);
+        shown++;
+    }
 }
 
 /* ------------------------------------------------------------ FOV: /data/vi-patch/fov.txt, applied live */
@@ -1235,16 +1253,7 @@ static void gy_tick(void) {
 #define RC_LOG    RADIO_DIR "/custom.log"
 #define RC_CLONE  0xE7C6000u
 #define RC_HASH   0xF60CF1EAu        /* joaat("vip_radio_custom"); names table answers it with "Custom" */
-static int is_audio(const char *n) {
-    const char *d = strrchr(n, '.');
-    return d && (!strcasecmp(d, ".mp3") || !strcasecmp(d, ".flac") || !strcasecmp(d, ".wav") || !strcasecmp(d, ".ogg"));
-}
-static int dir_has_music(const char *p) {
-    DIR *d = opendir(p); struct dirent *e; int r = 0;
-    while (d && !r && (e = readdir(d))) if (e->d_name[0] != '.' && is_audio(e->d_name)) r = 1;
-    if (d) closedir(d);
-    return r;
-}
+#include "radio_scan.h"             /* #204: root + first-level album folders, same places the player scans */
 static int music_present(void) {
     if (dir_has_music(RADIO_DIR)) return 1;
     for (int u = 0; u < 8; u++) { char p[32]; snprintf(p, sizeof p, "/mnt/usb%d/radio", u); if (dir_has_music(p)) return 1; }
@@ -1844,7 +1853,7 @@ static void ri_label(void) {
                       another text (mixed wheel names, user 2026-12-03), writing would put "Custom" on that other name */
         static const char want[] = "Thrillbilly Mud Club Radio"; char cur[sizeof want] = {0}; static uint64_t warned;
         int rr = rc_rd(str, cur, sizeof want - 1);   /* its own name, or "Custom" written into it in place (rc_cap_poll) */
-        if (rr || (memcmp(cur, want, sizeof want - 1) && memcmp(cur, "Custom\0illy Mud Club Radio", sizeof want - 1))) {
+        if (rr || !label_text_is_custom(cur, sizeof cur)) {
             if (warned != str) {
                 warned = str;
                 for (size_t i = 0; i < sizeof cur - 1; i++) if ((unsigned char)cur[i] < 0x20) cur[i] = '.';
@@ -2756,7 +2765,7 @@ static void own_tick(void) {
         if (!g_on[i] || !in_own(g)) continue;
         int st = g_own ? group_state(g_base, g) : S_FAIL;
         if (st == S_DONE) { lg("%s: already in place (own memory block)", g->name); continue; }
-        if (st != S_ORIG || apply_group(g_base, g)) { lg("%s: SKIPPED (own memory block %s, state %d)", g->name, g_own ? "there" : "not made", st); bad++; continue; }
+        if ((st != S_ORIG && st != S_OURS) || apply_group(g_base, g)) { if (st == S_MIXED) log_foreign(g_base, g); lg("%s: SKIPPED (own memory block %s, state %d)", g->name, g_own ? "there" : "not made", st); bad++; continue; }
         lg("%s: applied (own memory block)", g->name); ok++;
     }
     if (ok) memset(g_tog_last, 0xff, sizeof g_tog_last);   /* VI-PATCH rows show the new state (Gyro Aim row: on) */
@@ -2777,6 +2786,36 @@ static void fov_tick(void) {
         lg("FOV: third person %d%%, first person %d%%", t, p);
     } else { g_mem_t = t; g_mem_p = p; }                           /* failed: do not retry every second */
 }
+/* v4 diagnostics: watch the Unlock caves + ROWTAB + row blocks for foreign overwrites
+   after apply (LPZ interaction hunt: Settings crash). Code caves must never change; ROWTAB/blocks are
+   checksummed separately. Also dumps the LPZ bss slots 0xE7C6F80..0xE7C7020 once and on change. */
+static uint32_t fnv1a(const uint8_t *b, size_t n) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } return h; }
+static void unlock_watch(int reset) {
+    static uint32_t base_cave = 0, base_tab = 0; static uint8_t base_lpz[0xA0]; static int have = 0;
+    if (reset) { have = 0; return; }
+    if (!g_game || !g_base) return;
+    uint8_t buf[512]; uint32_t hc = 2166136261u, ht = 2166136261u;
+    static const struct { uint32_t rva, n; } caves[3] = { {0x8F6B880,79}, {0x8F6B8D0,129}, {0x8F6B954,62} };
+    for (int i = 0; i < 3; i++) { if (phys_rw(g_base + caves[i].rva, buf, caves[i].n, 0)) return; hc ^= fnv1a(buf, caves[i].n); hc *= 16777619u; }
+    if (phys_rw(g_base + 0xE7C72C0, buf, 192, 0)) return; ht ^= fnv1a(buf, 192); ht *= 16777619u;
+    if (phys_rw(g_base + 0xE7C7020, buf, 0xD0, 0)) return; ht ^= fnv1a(buf, 0xD0); ht *= 16777619u;
+    uint8_t lpz[0xA0]; if (phys_rw(g_base + 0xE7C6F80, lpz, sizeof lpz, 0)) return;
+    if (!have) {
+        have = 1; base_cave = hc; base_tab = ht; memcpy(base_lpz, lpz, sizeof lpz);
+        lg("Unlock watch: baseline caves %08x tab %08x, LPZ bss 6f80..7020:", hc, ht);
+        for (int r = 0; r < 0xA0; r += 32) lg("  %04x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+            0x6F80 + r, lpz[r],lpz[r+1],lpz[r+2],lpz[r+3],lpz[r+4],lpz[r+5],lpz[r+6],lpz[r+7],lpz[r+8],lpz[r+9],lpz[r+10],lpz[r+11],lpz[r+12],lpz[r+13],lpz[r+14],lpz[r+15],
+            lpz[r+16],lpz[r+17],lpz[r+18],lpz[r+19],lpz[r+20],lpz[r+21],lpz[r+22],lpz[r+23],lpz[r+24],lpz[r+25],lpz[r+26],lpz[r+27],lpz[r+28],lpz[r+29],lpz[r+30],lpz[r+31]);
+        return;
+    }
+    if (hc != base_cave) { lg("Unlock watch: CAVES CHANGED %08x -> %08x (foreign overwrite!)", base_cave, hc); base_cave = hc; }
+    if (ht != base_tab) { lg("Unlock watch: ROWTAB/blocks changed %08x -> %08x", base_tab, ht); base_tab = ht; }
+    if (memcmp(lpz, base_lpz, sizeof lpz)) {
+        int first = 0; while (first < 0xA0 && lpz[first] == base_lpz[first]) first++;
+        lg("Unlock watch: LPZ bss area changed from +%02x (rva %04x): %02x -> %02x", first, 0x6F80 + first, base_lpz[first], lpz[first]);
+        memcpy(base_lpz, lpz, sizeof lpz);
+    }
+}
 /* game running: follow fov.txt until the game closes. The view cave is checked every 5 s; values are
    written only while the FOV group bytes are exactly ours (our group, or the XML FOV / Ultrawide v0.4 entries).
    Any other content there (e.g. the v1 slider test cave) = nothing is written. */
@@ -2786,6 +2825,7 @@ static void game_loop(pid_t pid, uint64_t base, const struct pgroup *fovg) {
     g_gyr_last = -1; g_fpfov_last = -1; g_rv_last = -1;   /* new game: the rows start empty, put the saved values back */
     g_rc_state = 0; g_rc_stable = 0; g_rc_obj = 0; g_rc_play = 0; g_rc_cap = 0; g_ri = 0; g_ri_target = 0xFFFF; g_ri_st = 0; g_rw_cb = 0; g_rw_note = 0; g_rw_entry = -1; g_ri_blank = 0; g_lbl_obj = 0; g_lbl_orig = 0; g_lbl_last[0] = 0; g_lbl_pre = 0; g_lbl_on = 0; g_ic = 0; g_ic_tex = 0; g_ic_orig = 0; g_ic_slot = 0; g_ic_img = 0; g_ri_iconkey = 0; g_ip = 0; g_fic_n = 1; g_fic_i = 0; g_fold = 0; g_ip_pinned = 0; memset(g_fic_tex, 0, sizeof g_fic_tex); memset(g_fic_img, 0, sizeof g_fic_img); memset(g_fic_ui, 0, sizeof g_fic_ui);
     lv_reset(); memset(g_rbm, 0, sizeof g_rbm); g_rbm_dirty = 1; g_lv_mute = 0xFFFF; g_lv_blankhop = 0;
+    unlock_watch(1);
     cf_reset();
     for (;;) {
         int64_t t0 = now_ms();
@@ -2798,6 +2838,7 @@ static void game_loop(pid_t pid, uint64_t base, const struct pgroup *fovg) {
         }
         own_tick();
         fov_tick();
+        unlock_watch(0);
         int alive = 1;
         int64_t fast_at = now_ms() + 250, cf_at = 0;
         for (int64_t wait; (wait = t0 + 1000 - now_ms()) > 0;) {   /* pad every 50 ms, Color filter every 100 ms, rc_fast every 250 ms */
@@ -2826,54 +2867,110 @@ static pid_t wait_game(void) {
     }
 }
 
-/* patch the game that just started (or was already running); returns its eboot base, 0 = not reachable */
+/* patch the game that just started (or was already running); returns its eboot base, 0 = not reachable.
+   v5 bisect (LPZ build): upstream all-groups-together timing restored for every group EXCEPT Skip intro
+   logos, which still applies the moment it reads original/ours (Ali requires the intro skipped; v3/v4
+   early per-group apply at 8-22 ms is the suspect for the Settings crash that also happens without LPZ).
+   Radio player restart stays after patch_game in main(). */
 static uint64_t patch_game(pid_t pid, int n) {
+    int64_t t_pid = now_ms();
     uint64_t base = 0;
     for (int i = 0; i < 4000 && !(base = eboot_base(pid)); i++) usleep(5000);
     for (int i = 0; i < 1000 && !(g_cr3 = proc_cr3(pid)); i++) usleep(10000);
-    lg("GTA pid %d base 0x%llx cr3 %llx", pid, (unsigned long long)base, (unsigned long long)g_cr3);
+    lg("GTA pid %d base 0x%llx cr3 %llx (%lld ms after pid seen)", pid, (unsigned long long)base, (unsigned long long)g_cr3, (long long)(now_ms() - t_pid));
     if (!base || !g_cr3) { notify("could not reach the game"); return 0; }
-    /* own memory block: made later by own_tick, always (Gyro aim can be switched on live from its row, Color filter's
-       own presets use it); patches that live in it are applied then */
     g_own = 0; g_own_pending = 1;
 
     int ok = 0, already = 0, skipped = 0, later = 0;
-    int st[48];
-    /* wait until the code is loaded: every group either original or already patched (max 60 s) */
-    for (int t = 0; t < 3000; t++) {
-        int ready = 1;
-        for (int i = 0; i < n; i++) { if (!g_on[i] || (in_own(&GROUPS[i]) && !g_own)) continue; st[i] = group_state(base, &GROUPS[i]); if (st[i] == S_FAIL || st[i] == S_MIXED) ready = 0; }
-        if (ready) break;
-        usleep(20000);
-    }
+    int done[48] = {0};
     for (int i = 0; i < n; i++) {
         const struct pgroup *g = &GROUPS[i];
-        if (!g_on[i]) continue;
-        if (g->l == gV) {                 /* FOV and Ultrawide share the projection hook: Ultrawide wins */
+        if (!g_on[i]) { done[i] = 1; continue; }
+        if (g->l == gV) {
             int uw = 0;
             for (int j = 0; j < n; j++) if (g_on[j] && (GROUPS[j].l == gW21 || GROUPS[j].l == gW32)) uw = 1;
-            if (uw) { lg("%s: off (an Ultrawide patch is on; they can't be used together)", g->name); continue; }
+            if (uw) { lg("%s: off (an Ultrawide patch is on; they can't be used together)", g->name); done[i] = 1; continue; }
         }
-        if (in_own(g)) { lg("%s: later, once the game has started (own memory block)", g->name); later++; continue; }
-        if (g->l == g_names && base != 0x400000) { lg("%s: SKIPPED (eboot base is not 0x400000)", g->name); skipped++; continue; }
-        if (st[i] == S_ORIG) st[i] = group_state(base, g);   /* re-check: an earlier patch may share these bytes */
-        if (st[i] == S_DONE) { lg("%s: already in place", g->name); already++; continue; }
-        if (st[i] != S_ORIG) { lg("%s: SKIPPED (bytes are not 01.002.001 originals, state %d)", g->name, st[i]); skipped++; continue; }
-        if (apply_group(base, g)) { skipped++; continue; }
-        lg("%s: applied", g->name); ok++;
-        if (g->l == gNB) {                     /* No Bloom alone needs No lens flare's force line (shared) */
-            struct pgroup f = { "", 0, 1, &gL[2] };
-            if (group_state(base, &f) == S_ORIG && !apply_group(base, &f)) lg("No Bloom: force line added");
+        if (in_own(g)) { lg("%s: later, once the game has started (own memory block)", g->name); later++; done[i] = 1; continue; }
+        if (g->l == g_names && base != 0x400000) { lg("%s: SKIPPED (eboot base is not 0x400000)", g->name); skipped++; done[i] = 1; continue; }
+    }
+    int stable = 0, last_sig = -1, proceed = 0;
+    for (int t = 0; t < 3000; t++) {
+        int sts[48]; int remaining = 0, fail = 0, sig = 0, all_ready = 1;
+        for (int i = 0; i < n; i++) {
+            sts[i] = -1;
+            if (done[i]) continue;
+            sts[i] = group_state(base, &GROUPS[i]);
+            if (strcmp(GROUPS[i].name, "Skip intro logos")) {
+                sig = sig * 31 + sts[i] + 1;
+                if (sts[i] == S_FAIL || sts[i] == S_MIXED) all_ready = 0;
+                if (sts[i] == S_FAIL) fail = 1;
+            }
         }
-        if (!strcmp(g->name, "60 FPS") || !strcmp(g->name, "40 FPS")) {   /* game already running: refresh the frame time it computed at 30 */
-            uint32_t us = 1000000 / (g->name[0] == '4' ? 40 : FPS);
-            phys_rw(base + 0xe3be220, &us, 4, 1);
-            if (g->name[0] == '4') { uint8_t lock = 3; phys_rw(base + 0xe7bbb08, &lock, 1, 1); }   /* 3 vblanks at 120 Hz = 40 */
+        for (int i = 0; i < n; i++) {
+            if (done[i]) continue;
+            const struct pgroup *g = &GROUPS[i];
+            int st = sts[i];
+            int early = !strcmp(g->name, "Skip intro logos");
+            if (!early && !all_ready && !proceed) { remaining++; continue; }
+            if (st == S_DONE) { lg("%s: already in place (%lld ms)", g->name, (long long)(now_ms() - t_pid)); already++; done[i] = 1; continue; }
+            if (st == S_ORIG || st == S_OURS) {
+                if (st == S_OURS) lg("%s: relaunch residue (our bytes in padding), re-applying", g->name);
+                if (apply_group(base, g)) { lg("%s: SKIPPED (write failed)", g->name); skipped++; done[i] = 1; continue; }
+                lg("%s: applied (%lld ms after pid seen)", g->name, (long long)(now_ms() - t_pid)); ok++; done[i] = 1;
+                if (g->l == g_names) {   /* settings-crash diagnostics: prove the relocated caves + hook landed */
+                    int rb = group_state(base, g);
+                    uint8_t hk[8] = {0}; phys_rw(base + 0x1F6B340, hk, 8, 0);
+                    lg("Unlock verify: readback state %d (1=done), names hook %02x%02x%02x%02x%02x%02x%02x%02x, caves b880/b8d0/b954", rb, hk[0],hk[1],hk[2],hk[3],hk[4],hk[5],hk[6],hk[7]);
+                    /* v6 diagnostic dump: ROWTAB + each row block's value-cell/descriptor pointers,
+                       and the attribute-object fields Unlock writes (Weather/Time), vs upstream */
+                    lg("Unlock v11: baseline, FULL insertion, caves names=b880 owntabA=b8d0 owntabB=b954 icon=ae70");
+                    uint64_t rt[24] = {0};
+                    if (!phys_rw(base + 0xE7C72C0, rt, sizeof rt, 0))
+                        for (int r = 0; r < 24; r++) {
+                            if (!rt[r]) { lg("  row %d: (null terminator)", r); break; }
+                            uint64_t blk[13] = {0};
+                            uint32_t rva = (uint32_t)(rt[r] - 0x400000);
+                            if (phys_rw(base + rva, blk, sizeof blk, 0)) { lg("  row %d: block %llx READ FAIL", r, (unsigned long long)rt[r]); continue; }
+                            lg("  row %d: block %llx self %llx cell %llx tabdesc %llx desc %llx", r,
+                               (unsigned long long)rt[r], (unsigned long long)blk[0], (unsigned long long)blk[2],
+                               (unsigned long long)blk[11], (unsigned long long)blk[12]);
+                        }
+                    uint32_t ab[8] = {0};
+                    if (!phys_rw(base + 0xAB98BE4, ab, sizeof ab, 0))
+                        lg("  Weather attr AB98BE4: %08x %08x %08x %08x %08x %08x %08x %08x", ab[0],ab[1],ab[2],ab[3],ab[4],ab[5],ab[6],ab[7]);
+                    if (!phys_rw(base + 0xAB98AF8, ab, sizeof ab, 0))
+                        lg("  Time attr AB98AF8: %08x %08x %08x %08x %08x %08x %08x %08x", ab[0],ab[1],ab[2],ab[3],ab[4],ab[5],ab[6],ab[7]);
+                }
+                if (g->l == gNB) {
+                    struct pgroup f = { "", 0, 1, &gL[2] };
+                    if (group_state(base, &f) == S_ORIG && !apply_group(base, &f)) lg("No Bloom: force line added");
+                }
+                if (!strcmp(g->name, "60 FPS") || !strcmp(g->name, "40 FPS")) {
+                    uint32_t us = 1000000 / (g->name[0] == '4' ? 40 : FPS);
+                    phys_rw(base + 0xe3be220, &us, 4, 1);
+                    if (g->name[0] == '4') { uint8_t lock = 3; phys_rw(base + 0xe7bbb08, &lock, 1, 1); }
+                }
+                continue;
+            }
+            remaining++;
         }
+        if (!remaining) break;
+        if (proceed) break;   /* ready groups applied above; the rest are foreign and get skipped below */
+        if (!all_ready && !fail && sig == last_sig) { if (++stable >= 75) { lg("patch wait: states stable 1.5 s with foreign bytes present, proceeding"); proceed = 1; } }
+        else stable = 0;
+        last_sig = sig;
+        usleep(20000);
+    }
+    for (int i = 0; i < n; i++) if (!done[i]) {
+        int st = group_state(base, &GROUPS[i]);
+        lg("%s: SKIPPED (bytes are not 01.002.001 originals, state %d)", GROUPS[i].name, st);
+        if (st == S_MIXED) log_foreign(base, &GROUPS[i]);
+        skipped++;
     }
     if (skipped) notify("%d patches applied, %d skipped (see /data/vi-patch/payload.log)", ok + already, skipped);
     else notify("%d patches applied", ok + already);
-    lg("done: %d applied, %d already, %d skipped, %d later", ok, already, skipped, later);
+    lg("done: %d applied, %d already, %d skipped, %d later (%lld ms after pid seen)", ok, already, skipped, later, (long long)(now_ms() - t_pid));
     return base;
 }
 
@@ -2908,7 +3005,6 @@ int main(void) {
             pid = wait_game();
             load_config(ng);                 /* the game just started: read vipatch.txt again (edited while we waited) */
             for (int i = 0; i < ng; i++) lg("now %s=%d", GROUPS[i].name, g_on[i]);
-            player_restart();                /* rescan: music added / USB plugged in while we waited */
         }
         if (hz_wanted() && !kill(pid, SIGSTOP)) {   /* early, before the game opens the screen / sets up memory */
             g_pid = pid; g_cr3 = 0;
@@ -2916,6 +3012,7 @@ int main(void) {
             kill(pid, SIGCONT);
         }
         uint64_t base = patch_game(pid, ng);
+        player_restart();                /* after patching: its up-to-2 s stop-wait must not delay Skip intro logos */
         game_loop(pid, base, base ? fovg : NULL);
         pid = -1;
     }
